@@ -96,7 +96,12 @@ export const CallControls: React.FC<{
     if (!supabase) throw new Error('کال سروس دستیاب نہیں۔ دوبارہ لاگ اِن کریں۔');
     currentCallIdRef.current = callId;
     callSessionReadyRef.current = callAlreadyExists;
-    const turnResponse = await fetch('/api/calls/turn', { cache: 'no-store' });
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError || !sessionData.session) throw new Error('دوبارہ لاگ اِن کریں، پھر کال کریں۔');
+    const turnResponse = await fetch('/api/calls/turn', {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${sessionData.session.access_token}` },
+    });
     if (!turnResponse.ok) {
       const details = await turnResponse.json().catch(() => ({})) as { error?: string };
       throw new Error(details.error || 'کال کے لیے نیٹ ورک کنکشن تیار نہیں ہو سکا۔');
