@@ -23,6 +23,8 @@ export default defineConfig(() => {
           'manifest.webmanifest',
         ],
         workbox: {
+          // Load the Web Push handlers into the generated Workbox service worker.
+          importScripts: ['/push-sw.js'],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
