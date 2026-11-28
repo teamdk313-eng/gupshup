@@ -7,13 +7,22 @@ self.addEventListener('push', (event) => {
   }
 
   const title = typeof payload.title === 'string' ? payload.title : 'Gupshup';
+  const isCall = payload.type === 'incoming_call';
   const options = {
     body: typeof payload.body === 'string' ? payload.body : 'You have a new message.',
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
     tag: typeof payload.tag === 'string' ? payload.tag : 'gupshup-message',
-    renotify: false,
-    data: { url: typeof payload.url === 'string' ? payload.url : '/' },
+    renotify: isCall,
+    requireInteraction: isCall,
+    silent: false,
+    vibrate: isCall ? [500, 250, 500, 250, 800] : [180, 100, 180],
+    data: {
+      url: typeof payload.url === 'string' ? payload.url : '/',
+      type: payload.type === 'incoming_call' ? 'incoming_call' : 'message',
+      callId: typeof payload.callId === 'string' ? payload.callId : null,
+    },
+    ...(isCall ? { actions: [{ action: 'open-call', title: 'Open Gupshup' }] } : {}),
   };
 
   event.waitUntil(self.registration.showNotification(title, options));
