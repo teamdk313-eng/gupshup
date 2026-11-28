@@ -16,7 +16,7 @@ export const CallControls: React.FC<{
   userId: string;
   contactId: string;
   contactName: string;
-  contactsById: Record<string, { name: string }>;
+  contactsById: Record<string, { name: string; avatarUrl?: string }>;
   disabled?: boolean;
 }> = ({ userId, contactId, contactName, contactsById, disabled = false }) => {
   const [call, setCall] = useState<CallRow | null>(null);
@@ -25,9 +25,12 @@ export const CallControls: React.FC<{
   const [connecting, setConnecting] = useState(false);
   const [muted, setMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
+  const [remoteCameraOff, setRemoteCameraOff] = useState(true);
+  const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('user');
   const [remoteReady, setRemoteReady] = useState(false);
   const [localReady, setLocalReady] = useState(false);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const callControlChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -42,6 +45,8 @@ export const CallControls: React.FC<{
 
   useEffect(() => { callRef.current = call; }, [call]);
   const peerName = incoming ? (contactsById[incoming.caller_id]?.name ?? 'Gupshup صارف') : call ? (contactsById[call.caller_id === userId ? call.callee_id : call.caller_id]?.name ?? contactName) : contactName;
+  const peerAvatarUrl = incoming ? contactsById[incoming.caller_id]?.avatarUrl : call ? contactsById[call.caller_id === userId ? call.callee_id : call.caller_id]?.avatarUrl : contactsById[contactId]?.avatarUrl;
+  const peerInitial = (peerName || contactName || 'G').trim().charAt(0).toUpperCase();
 
   const closeMedia = useCallback(() => {
     pcRef.current?.close();
@@ -62,6 +67,10 @@ export const CallControls: React.FC<{
     setRemoteReady(false);
     setMuted(false);
     setCameraOff(false);
+    setRemoteCameraOff(true);
+    setCameraFacing('user');
+    if (callControlChannelRef.current && supabase) void supabase.removeChannel(callControlChannelRef.current);
+    callControlChannelRef.current = null;
     setConnecting(false);
   }, []);
 
@@ -112,7 +121,7 @@ export const CallControls: React.FC<{
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: true,
-      video: type === 'video' ? { facingMode: 'user' } : false,
+      video: type === 'video' ? { facingMode: { ideal: cameraFacing } } : false,
     });
     localStreamRef.current = stream;
     setLocalReady(true);
@@ -143,7 +152,7 @@ export const CallControls: React.FC<{
       }
     };
     return pc;
-  }, [userId, publishLocalCandidate]);
+  }, [userId, publishLocalCandidate, cameraFacing]);
 
   // Media elements are mounted only after the call panel renders. Attach streams
   // here as well as in ontrack so local and remote camera previews cannot be missed.
@@ -165,6 +174,29 @@ export const CallControls: React.FC<{
       void remoteAudioRef.current.play().catch(() => {});
     }
   }, [call?.id, call?.call_type, localReady, remoteReady]);
+
+
+  useEffect(() => {
+    if (!supabase || !call?.id || call.call_type !== 'video') return;
+    const channel = supabase.channel(`call-controls-${call.id}`);
+    callControlChannelRef.current = channel;
+    channel.on('broadcast', { event: 'camera-state' }, ({ payload }) => {
+      if (typeof payload?.off === 'boolean') setRemoteCameraOff(payload.off);
+    }).subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        void channel.send({ type: 'broadcast', event: 'camera-state', payload: { off: cameraOff } });
+      }
+    });
+    return () => {
+      if (callControlChannelRef.current === channel) callControlChannelRef.current = null;
+      void supabase?.removeChannel(channel);
+    };
+  }, [call?.id, call?.call_type]);
+
+  const broadcastCameraState = (off: boolean) => {
+    const channel = callControlChannelRef.current;
+    if (channel) void channel.send({ type: 'broadcast', event: 'camera-state', payload: { off } });
+  };
 
   const flushCandidates = useCallback(async (pc: RTCPeerConnection) => {
     const queued = pendingCandidatesRef.current.splice(0);
@@ -330,6 +362,36 @@ export const CallControls: React.FC<{
     const next = !cameraOff;
     localStreamRef.current?.getVideoTracks().forEach((track) => { track.enabled = !next; });
     setCameraOff(next);
+    broadcastCameraState(next);
+  };
+
+  const switchCamera = async () => {
+    if (!localStreamRef.current || !pcRef.current || call?.call_type !== 'video') return;
+    const nextFacing = cameraFacing === 'user' ? 'environment' : 'user';
+    try {
+      const replacementStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { exact: nextFacing } },
+      });
+      const replacementTrack = replacementStream.getVideoTracks()[0];
+      if (!replacementTrack) throw new Error('Camera unavailable');
+      const sender = pcRef.current.getSenders().find((item) => item.track?.kind === 'video');
+      if (!sender) throw new Error('Video track unavailable');
+      await sender.replaceTrack(replacementTrack);
+      const previousTrack = localStreamRef.current.getVideoTracks()[0];
+      if (previousTrack) {
+        localStreamRef.current.removeTrack(previousTrack);
+        previousTrack.stop();
+      }
+      localStreamRef.current.addTrack(replacementTrack);
+      setCameraFacing(nextFacing);
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+        void localVideoRef.current.play().catch(() => {});
+      }
+    } catch (error) {
+      setCallError(error instanceof Error ? error.message : 'کیمرہ تبدیل نہیں ہو سکا۔');
+    }
   };
 
   useEffect(() => () => closeMedia(), [closeMedia]);
@@ -384,9 +446,14 @@ export const CallControls: React.FC<{
           <div className="relative flex-1 min-h-0 flex items-center justify-center p-3">
             {call.call_type === 'video' ? (
               <>
-                <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-cover rounded-2xl bg-slate-900" />
-                {!remoteReady && <div className="absolute text-sm text-white/70">رابطہ قائم ہو رہا ہے…</div>}
-                <video ref={localVideoRef} autoPlay playsInline muted className="absolute right-6 top-6 w-28 sm:w-40 aspect-[3/4] object-cover rounded-xl border border-white/30 bg-slate-800" />
+                <video ref={remoteVideoRef} autoPlay playsInline className={`w-full h-full object-cover rounded-2xl bg-slate-900 ${remoteCameraOff ? 'hidden' : ''}`} />
+                {(remoteCameraOff || !remoteReady) && (
+                  <div className="absolute inset-3 rounded-2xl bg-slate-900 flex flex-col items-center justify-center gap-3">
+                    {peerAvatarUrl ? <img src={peerAvatarUrl} alt={peerName} className="w-28 h-28 rounded-full object-cover border-2 border-white/20" /> : <div className="w-28 h-28 rounded-full bg-white/10 flex items-center justify-center text-4xl font-semibold">{peerInitial}</div>}
+                    <span className="text-sm text-white/75">{remoteCameraOff ? 'کیمرہ بند ہے' : 'رابطہ قائم ہو رہا ہے…'}</span>
+                  </div>
+                )}
+                {!cameraOff && <video ref={localVideoRef} autoPlay playsInline muted className="absolute right-6 top-6 w-28 sm:w-40 aspect-[3/4] object-cover rounded-xl border border-white/30 bg-slate-800" />}
               </>
             ) : (
               <>
@@ -400,8 +467,10 @@ export const CallControls: React.FC<{
           </div>
           <div className="flex items-center justify-center gap-5 p-7">
             <button type="button" onClick={toggleMute} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="مائیکروفون بند یا کھولیں"><span className="material-symbols-outlined">{muted ? 'mic_off' : 'mic'}</span></button>
-            {call.call_type === 'video' && <button type="button" onClick={toggleCamera} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="کیمرہ بند یا کھولیں"><span className="material-symbols-outlined">{cameraOff ? 'videocam_off' : 'videocam'}</span></button>}
-            <button type="button" onClick={() => void endCall()} className="w-16 h-16 rounded-full bg-red-600 flex items-center justify-center" aria-label="کال ختم کریں"><span className="material-symbols-outlined text-2xl">call_end</span></button>
+            {call.call_type === 'video' && <button type="button" onClick={toggleCamera} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="کیمرہ بند یا کھولیں"><span className="material-symbols-outlined">{cameraOff ? 'videocam_off' : 'videocam'}</span></button>
+              <button type="button" onClick={() => void switchCamera()} disabled={cameraOff} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center disabled:opacity-40" aria-label="فرنٹ یا بیک کیمرہ تبدیل کریں" title="فرنٹ/بیک کیمرہ"><span className="material-symbols-outlined">flip_camera_ios</span></button>
+            </>}
+            <button type="button" onClick={() => void endCall() className="w-16 h-16 rounded-full bg-red-600 flex items-center justify-center" aria-label="کال ختم کریں"><span className="material-symbols-outlined text-2xl">call_end</span></button>
           </div>
           {!localReady && <div className="pb-3 text-center text-xs text-white/50">مائیکروفون/کیمرہ کی اجازت درکار ہے</div>}
         </div>
