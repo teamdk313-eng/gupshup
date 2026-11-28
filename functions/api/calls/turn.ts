@@ -1,6 +1,8 @@
 interface Env {
   TURN_KEY_ID?: string;
   TURN_API_TOKEN?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_PUBLISHABLE_KEY?: string;
 }
 
 export async function onRequestGet({ request, env }: { request: Request; env: Env }): Promise<Response> {
@@ -11,6 +13,16 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     'Vary': 'Origin',
   };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers });
+
+  const authorization = request.headers.get('Authorization') || '';
+  const accessToken = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!accessToken || !env.SUPABASE_URL || !env.SUPABASE_PUBLISHABLE_KEY) {
+    return json({ error: 'Please sign in before starting a call.' }, 401);
+  }
+  const authCheck = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${accessToken}` },
+  });
+  if (!authCheck.ok) return json({ error: 'Your session has expired. Please sign in again.' }, 401);
 
   if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) {
     return json({ error: 'Call relay is not configured on the server yet.' }, 503);
