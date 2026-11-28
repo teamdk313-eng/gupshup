@@ -40,7 +40,7 @@ Deno.serve(async (request: Request) => {
   if (authError || !authData.user) return json({ error: "Your session has expired." }, 401);
   const userId = authData.user.id;
 
-  let body: { action?: string; subscription?: PushSubscription; endpoint?: string; messageId?: string };
+  let body: { action?: string; subscription?: PushSubscription; endpoint?: string; messageId?: string; callId?: string };
   try {
     body = await request.json();
   } catch {
@@ -87,6 +87,56 @@ Deno.serve(async (request: Request) => {
       .delete().eq("user_id", userId).eq("endpoint", body.endpoint);
     if (error) return json({ error: "Could not remove this device subscription." }, 500);
     return json({ unsubscribed: true });
+  }
+
+  if (body.action === "send-call") {
+    if (typeof body.callId !== "string") return json({ error: "Invalid call ID." }, 400);
+    const { data: call, error: callError } = await admin.from("call_sessions")
+      .select("id, caller_id, callee_id, call_type, status")
+      .eq("id", body.callId).eq("caller_id", userId).eq("status", "ringing").maybeSingle();
+    if (callError || !call) return json({ error: "Active outgoing call not found." }, 404);
+
+    const [{ data: callerProfile }, { data: subscriptions }, { data: config, error: configError }] = await Promise.all([
+      admin.from("profiles").select("username, avatar_url").eq("id", userId).maybeSingle(),
+      admin.from("push_subscriptions").select("endpoint, subscription").eq("user_id", call.callee_id),
+      admin.rpc("get_private_push_config").maybeSingle(),
+    ]);
+    if (configError || !config?.public_key || !config?.private_key || !config?.subject) {
+      console.error("Push signing configuration is unavailable:", configError?.message);
+      return json({ error: "Push service is not ready." }, 503);
+    }
+    const devices = subscriptions ?? [];
+    if (!devices.length) return json({ sent: 0, devices: 0 });
+    webpush.setVapidDetails(config.subject, config.public_key, config.private_key);
+    const callerName = callerProfile?.username ? `@${callerProfile.username}` : "Gupshup member";
+    const callLabel = call.call_type === "video" ? "Video call" : "Audio call";
+    const payload = JSON.stringify({
+      type: "incoming_call",
+      callId: call.id,
+      callType: call.call_type,
+      callerId: userId,
+      title: `Incoming ${callLabel}`,
+      body: `${callerName} is calling you`,
+      tag: `gupshup-call-${call.id}`,
+      url: `/?incomingCall=${encodeURIComponent(call.id)}`,
+    });
+    let sent = 0;
+    let removed = 0;
+    await Promise.all(devices.map(async (device) => {
+      try {
+        await webpush.sendNotification(device.subscription, payload, { TTL: 60, urgency: "high" });
+        sent += 1;
+      } catch (error) {
+        const statusCode = (error as { statusCode?: number }).statusCode;
+        if (statusCode === 404 || statusCode === 410) {
+          const { error: deleteError } = await admin.from("push_subscriptions").delete().eq("endpoint", device.endpoint);
+          if (!deleteError) removed += 1;
+        } else {
+          console.warn("Call push delivery failed for a device:", statusCode ?? "unknown status");
+        }
+      }
+    }));
+    return json({ sent, devices: devices.length, removed });
   }
 
   if (body.action !== "send" || typeof body.messageId !== "string") {
