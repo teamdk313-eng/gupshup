@@ -300,6 +300,11 @@ export const CallControls: React.FC<{
       if (error) throw error;
       callSessionReadyRef.current = true;
       await flushLocalCandidates();
+      void supabase.functions.invoke('push-notifications', {
+        body: { action: 'send-call', callId: id },
+      }).then(({ error: pushError }) => {
+        if (pushError) console.warn('Incoming call notification could not be sent:', pushError.message);
+      });
       setCall(data as CallRow);
     } catch (error) {
       closeMedia();
