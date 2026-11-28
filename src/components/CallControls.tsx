@@ -467,10 +467,11 @@ export const CallControls: React.FC<{
           </div>
           <div className="flex items-center justify-center gap-5 p-7">
             <button type="button" onClick={toggleMute} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="مائیکروفون بند یا کھولیں"><span className="material-symbols-outlined">{muted ? 'mic_off' : 'mic'}</span></button>
-            {call.call_type === 'video' && <button type="button" onClick={toggleCamera} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="کیمرہ بند یا کھولیں"><span className="material-symbols-outlined">{cameraOff ? 'videocam_off' : 'videocam'}</span></button>
+            {call.call_type === 'video' && <>
+              <button type="button" onClick={toggleCamera} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center" aria-label="کیمرہ بند یا کھولیں"><span className="material-symbols-outlined">{cameraOff ? 'videocam_off' : 'videocam'}</span></button>
               <button type="button" onClick={() => void switchCamera()} disabled={cameraOff} className="w-14 h-14 rounded-full bg-white/15 flex items-center justify-center disabled:opacity-40" aria-label="فرنٹ یا بیک کیمرہ تبدیل کریں" title="فرنٹ/بیک کیمرہ"><span className="material-symbols-outlined">flip_camera_ios</span></button>
             </>}
-            <button type="button" onClick={() => void endCall() className="w-16 h-16 rounded-full bg-red-600 flex items-center justify-center" aria-label="کال ختم کریں"><span className="material-symbols-outlined text-2xl">call_end</span></button>
+            <button type="button" onClick={() => void endCall()} className="w-16 h-16 rounded-full bg-red-600 flex items-center justify-center" aria-label="کال ختم کریں"><span className="material-symbols-outlined text-2xl">call_end</span></button>
           </div>
           {!localReady && <div className="pb-3 text-center text-xs text-white/50">مائیکروفون/کیمرہ کی اجازت درکار ہے</div>}
         </div>
