@@ -78,6 +78,55 @@ function getCurrentTimeLabel(): string {
   return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
+function base64UrlToUint8Array(value: string): Uint8Array {
+  const padded = value + '='.repeat((4 - (value.length % 4)) % 4);
+  const binary = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+async function registerPushSubscription(): Promise<void> {
+  if (!supabase || typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    throw new Error('This browser does not support background push notifications. Install the Gupshup app or use a supported browser.');
+  }
+
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError || !sessionData.session) throw new Error('Please sign in again to enable notifications.');
+
+  const { data: keyData, error: keyError } = await supabase.functions.invoke('push-notifications', {
+    body: { action: 'vapid-public-key' },
+  });
+  if (keyError || typeof keyData?.publicKey !== 'string') {
+    throw new Error(keyError?.message || 'Push notification service is not ready.');
+  }
+
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: base64UrlToUint8Array(keyData.publicKey) as BufferSource,
+    });
+  }
+
+  const { error: saveError } = await supabase.functions.invoke('push-notifications', {
+    body: { action: 'subscribe', subscription: subscription.toJSON() },
+  });
+  if (saveError) throw new Error(saveError.message || 'Could not save this device for notifications.');
+}
+
+function sendPushNotification(messageId: string): void {
+  if (!supabase || !messageId) return;
+  void supabase.functions.invoke('push-notifications', {
+    body: { action: 'send', messageId },
+  }).then(({ error }) => {
+    if (error) console.warn('Background push notification could not be sent:', error.message);
+  }).catch((error: unknown) => {
+    console.warn('Background push notification request failed:', error);
+  });
+}
+
 const VALID_APP_SCREENS: AppScreen[] = [
   'discover',
   'search-people',
@@ -378,6 +427,7 @@ export default function App() {
   } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const presenceChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null);
+  const pushSubscriptionUserRef = useRef<string | null>(null);
 
   useEffect(() => {
     const handleUpdateReady = () => setUpdateAvailable(true);
@@ -411,6 +461,22 @@ export default function App() {
     setNotificationPermission(permission);
     setShowNotificationPrompt(permission === 'default');
   }, [supabaseSession?.user.id]);
+
+  // If a user already granted notification permission on this device, register
+  // its push subscription after the service worker becomes available.
+  useEffect(() => {
+    const userId = supabaseSession?.user.id;
+    if (!userId) {
+      pushSubscriptionUserRef.current = null;
+      return;
+    }
+    if (notificationPermission !== 'granted' || pushSubscriptionUserRef.current === userId) return;
+    pushSubscriptionUserRef.current = userId;
+    void registerPushSubscription().catch((error: unknown) => {
+      pushSubscriptionUserRef.current = null;
+      console.warn('Could not register background push notifications:', error);
+    });
+  }, [supabaseSession?.user.id, notificationPermission]);
 
   // Count one activity minute only while the app is visible and recently used.
   // The database stores minute buckets only; it never receives message content.
@@ -455,7 +521,9 @@ export default function App() {
       setNotificationPermission(permission);
       setShowNotificationPrompt(false);
       if (permission === 'granted') {
-        showToast('Notifications are enabled.');
+        pushSubscriptionUserRef.current = supabaseSession?.user.id ?? null;
+        await registerPushSubscription();
+        showToast('Background notifications are enabled on this device.');
       } else {
         showToast('Notifications are still turned off. You can enable them in browser settings.');
       }
@@ -857,24 +925,6 @@ export default function App() {
               : (row.body || 'Sent you a message');
         setIncomingNotification({ chatId: mapped.chatId, senderName, preview });
 
-        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-          try {
-            const notice = new Notification(`New message from ${senderName}`, {
-              body: preview,
-              icon: '/pwa-192x192.png',
-              tag: `gupshup-message-${row.id}`,
-            });
-            notice.onclick = () => {
-              window.focus();
-              setActiveChatId(mapped.chatId);
-              setScreen('chat');
-              setIncomingNotification(null);
-              notice.close();
-            };
-          } catch (error) {
-            console.warn('Could not show message notification:', error);
-          }
-        }
       }
 
       setMessagesByChat((prev) => {
@@ -1191,6 +1241,7 @@ export default function App() {
 
       if (error) throw error;
       if (!data) throw new Error('Database did not return the saved message.');
+      sendPushNotification(data.id);
 
       const mapped = await mapDatabaseMessage(data as GupshupMessageRow, senderId);
       appendMessage(mapped.chatId, mapped.message);
@@ -1271,6 +1322,8 @@ export default function App() {
         reply_to_sender_name: replyFields.replyToSenderName ?? null,
       }).select('id, sender_id, receiver_id, body, kind, media_path, media_mime_type, media_name, media_size, duration_seconds, waveform, reply_to_id, reply_to_snippet, reply_to_sender_name, created_at, expires_at').single();
       if (error) throw error;
+      if (!data) throw new Error('Database did not return the saved photo message.');
+      sendPushNotification(data.id);
       const mapped = await mapDatabaseMessage(data as GupshupMessageRow, senderId);
       appendMessage(mapped.chatId, mapped.message);
       setReplyTarget(null);
@@ -1347,6 +1400,8 @@ export default function App() {
         reply_to_sender_name: replyFields.replyToSenderName ?? null,
       }).select('id, sender_id, receiver_id, body, kind, media_path, media_mime_type, media_name, media_size, duration_seconds, waveform, reply_to_id, reply_to_snippet, reply_to_sender_name, created_at').single();
       if (error) throw error;
+      if (!data) throw new Error('Database did not return the saved voice message.');
+      sendPushNotification(data.id);
       const mapped = await mapDatabaseMessage(data as GupshupMessageRow, senderId);
       appendMessage(mapped.chatId, mapped.message);
       setReplyTarget(null);
