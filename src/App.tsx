@@ -127,6 +127,22 @@ function sendPushNotification(messageId: string): void {
   });
 }
 
+async function removePushSubscription(): Promise<void> {
+  if (!supabase || typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.getSubscription();
+    if (!subscription) return;
+    const { error } = await supabase.functions.invoke('push-notifications', {
+      body: { action: 'unsubscribe', endpoint: subscription.endpoint },
+    });
+    if (error) console.warn('Could not remove server push subscription:', error.message);
+    await subscription.unsubscribe();
+  } catch (error) {
+    console.warn('Could not clear this device push subscription:', error);
+  }
+}
+
 const VALID_APP_SCREENS: AppScreen[] = [
   'discover',
   'search-people',
@@ -527,8 +543,11 @@ export default function App() {
       } else {
         showToast('Notifications are still turned off. You can enable them in browser settings.');
       }
-    } catch {
-      showToast('Could not request notification permission. Please check browser settings.');
+    } catch (error) {
+      pushSubscriptionUserRef.current = null;
+      showToast(error instanceof Error
+        ? `Could not enable background notifications: ${error.message}`
+        : 'Could not enable background notifications. Please check browser settings.');
     }
   };
 
@@ -1084,8 +1103,14 @@ export default function App() {
     return false;
   };
 
-  const handleDisconnectDrive = async () => {
+  const handleSignOut = async () => {
+    await removePushSubscription();
+    pushSubscriptionUserRef.current = null;
     await signOutSupabase();
+  };
+
+  const handleDisconnectDrive = async () => {
+    await handleSignOut();
     setSupabaseSession(null);
     setIsDemoPreview(false);
     refreshDriveState();
@@ -1651,7 +1676,7 @@ export default function App() {
       variant: 'danger',
       icon: 'logout',
       action: async () => {
-        await signOutSupabase();
+        await handleSignOut();
         setSupabaseSession(null);
         setIsDemoPreview(false);
         refreshDriveState();
@@ -1673,7 +1698,7 @@ export default function App() {
         // Ignore storage errors
       }
     }
-    await signOutSupabase().catch(() => {});
+    await handleSignOut().catch(() => {});
     setSupabaseSession(null);
     setIsDemoPreview(false);
     refreshDriveState();
@@ -1708,7 +1733,7 @@ export default function App() {
   );
 
   if (effectiveScreen === 'admin') {
-    return <SuperAdminPanel email={supabaseSession?.user.email ?? ''} onSignOut={() => void signOutSupabase()} />;
+    return <SuperAdminPanel email={supabaseSession?.user.email ?? ''} onSignOut={() => void handleSignOut()} />;
   }
 
   if (isCurrentUserBanned && supabaseSession) {
@@ -1724,7 +1749,7 @@ export default function App() {
             <span className="material-symbols-outlined">chat</span>
             Appeal on WhatsApp
           </a>
-          <button type="button" onClick={() => void signOutSupabase()} className="mt-3 w-full rounded-xl bg-surface-container-low px-5 py-3 text-sm font-semibold text-on-surface">Sign out</button>
+          <button type="button" onClick={() => void handleSignOut()} className="mt-3 w-full rounded-xl bg-surface-container-low px-5 py-3 text-sm font-semibold text-on-surface">Sign out</button>
         </section>
       </main>
     );
