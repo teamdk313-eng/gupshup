@@ -35,6 +35,9 @@ export const CallControls: React.FC<{
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const callRef = useRef<CallRow | null>(null);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingLocalCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const callSessionReadyRef = useRef(false);
+  const currentCallIdRef = useRef<string | null>(null);
   const processedCandidateIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => { callRef.current = call; }, [call]);
@@ -51,6 +54,9 @@ export const CallControls: React.FC<{
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     pendingCandidatesRef.current = [];
+    pendingLocalCandidatesRef.current = [];
+    callSessionReadyRef.current = false;
+    currentCallIdRef.current = null;
     processedCandidateIdsRef.current.clear();
     setLocalReady(false);
     setRemoteReady(false);
@@ -59,8 +65,46 @@ export const CallControls: React.FC<{
     setConnecting(false);
   }, []);
 
-  const preparePeer = useCallback(async (callId: string, type: CallType) => {
+  const publishLocalCandidate = useCallback(async (candidate: RTCIceCandidateInit) => {
+    if (!callSessionReadyRef.current || !currentCallIdRef.current) {
+      pendingLocalCandidatesRef.current.push(candidate);
+      return;
+    }
+    if (!supabase) return;
+    const { error } = await supabase.from('call_ice_candidates').insert({
+      call_id: currentCallIdRef.current,
+      sender_id: userId,
+      candidate,
+    });
+    if (error) console.warn('Could not publish ICE candidate:', error.message);
+  }, [userId]);
+
+  const flushLocalCandidates = useCallback(async () => {
+    if (!supabase || !currentCallIdRef.current || !callSessionReadyRef.current) return;
+    const queued = pendingLocalCandidatesRef.current.splice(0);
+    for (const candidate of queued) {
+      const { error } = await supabase.from('call_ice_candidates').insert({
+        call_id: currentCallIdRef.current,
+        sender_id: userId,
+        candidate,
+      });
+      if (error) console.warn('Could not publish queued ICE candidate:', error.message);
+    }
+  }, [userId]);
+
+  const preparePeer = useCallback(async (callId: string, type: CallType, callAlreadyExists = false) => {
     if (!supabase) throw new Error('کال سروس دستیاب نہیں۔ دوبارہ لاگ اِن کریں۔');
+    currentCallIdRef.current = callId;
+    callSessionReadyRef.current = callAlreadyExists;
+    const turnResponse = await fetch('/api/calls/turn', { cache: 'no-store' });
+    if (!turnResponse.ok) {
+      const details = await turnResponse.json().catch(() => ({})) as { error?: string };
+      throw new Error(details.error || 'کال کے لیے نیٹ ورک کنکشن تیار نہیں ہو سکا۔');
+    }
+    const turnConfig = await turnResponse.json() as { iceServers?: RTCIceServer[] };
+    if (!Array.isArray(turnConfig.iceServers) || !turnConfig.iceServers.length) {
+      throw new Error('کال کے لیے محفوظ نیٹ ورک سرور دستیاب نہیں۔');
+    }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: true,
       video: type === 'video' ? { facingMode: 'user' } : false,
@@ -74,40 +118,48 @@ export const CallControls: React.FC<{
     }
 
     const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceServers: turnConfig.iceServers,
+      iceCandidatePoolSize: 4,
     });
     pcRef.current = pc;
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     pc.ontrack = (event) => {
-      const incomingStream = event.streams[0];
-      if (!incomingStream) return;
+      const incomingStream = event.streams[0] ?? remoteStreamRef.current ?? new MediaStream();
+      if (!event.streams[0]) incomingStream.addTrack(event.track);
       remoteStreamRef.current = incomingStream;
       setRemoteReady(true);
-      if (remoteVideoRef.current) {
-        remoteVideoRef.current.srcObject = incomingStream;
-        void remoteVideoRef.current.play().catch(() => {});
-      }
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = incomingStream;
-        void remoteAudioRef.current.play().catch(() => {});
-      }
     };
     pc.onicecandidate = (event) => {
-      if (event.candidate && supabase) {
-        void supabase.from('call_ice_candidates').insert({
-          call_id: callId,
-          sender_id: userId,
-          candidate: event.candidate.toJSON(),
-        });
-      }
+      if (event.candidate) void publishLocalCandidate(event.candidate.toJSON());
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
-        if (pc.connectionState !== 'closed') setCallError('کنکشن منقطع ہو گیا۔ دوبارہ کال کرنے کی کوشش کریں۔');
+      if (pc.connectionState === 'failed') {
+        setCallError('نیٹ ورک کنکشن قائم نہیں ہو سکا۔ انٹرنیٹ چیک کر کے دوبارہ کال کریں۔');
       }
     };
     return pc;
-  }, [userId]);
+  }, [userId, publishLocalCandidate]);
+
+  // Media elements are mounted only after the call panel renders. Attach streams
+  // here as well as in ontrack so local and remote camera previews cannot be missed.
+  useEffect(() => {
+    const local = localStreamRef.current;
+    if (localVideoRef.current && local && localVideoRef.current.srcObject !== local) {
+      localVideoRef.current.srcObject = local;
+      localVideoRef.current.muted = true;
+      void localVideoRef.current.play().catch(() => {});
+    }
+    const remote = remoteStreamRef.current;
+    if (remoteVideoRef.current && remote && remoteVideoRef.current.srcObject !== remote) {
+      remoteVideoRef.current.srcObject = remote;
+      remoteVideoRef.current.muted = false;
+      void remoteVideoRef.current.play().catch(() => {});
+    }
+    if (remoteAudioRef.current && remote && remoteAudioRef.current.srcObject !== remote) {
+      remoteAudioRef.current.srcObject = remote;
+      void remoteAudioRef.current.play().catch(() => {});
+    }
+  }, [call?.id, call?.call_type, localReady, remoteReady]);
 
   const flushCandidates = useCallback(async (pc: RTCPeerConnection) => {
     const queued = pendingCandidatesRef.current.splice(0);
@@ -139,26 +191,30 @@ export const CallControls: React.FC<{
 
   useEffect(() => {
     if (!supabase || !call?.id) return;
+    const applyCallUpdate = async (row: CallRow) => {
+      setCall(row);
+      if (row.status === 'ended' || row.status === 'rejected' || row.status === 'missed') {
+        closeMedia();
+        setCall(null);
+        setCallError(row.status === 'rejected' ? 'سامنے والے نے کال قبول نہیں کی۔' : 'کال ختم ہو گئی۔');
+        return;
+      }
+      const pc = pcRef.current;
+      if (row.answer && pc && !pc.currentRemoteDescription && row.caller_id === userId) {
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(row.answer));
+          await flushCandidates(pc);
+          setConnecting(false);
+        } catch { setCallError('کال کنکشن قائم نہیں ہو سکا۔'); }
+      }
+    };
     const callChannel = supabase.channel(`call-session-${call.id}`)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'call_sessions', filter: `id=eq.${call.id}` }, async (payload) => {
-        const row = payload.new as CallRow;
-        setCall(row);
-        if (row.status === 'ended' || row.status === 'rejected' || row.status === 'missed') {
-          closeMedia();
-          setCall(null);
-          setCallError(row.status === 'rejected' ? 'سامنے والے نے کال قبول نہیں کی۔' : 'کال ختم ہو گئی۔');
-          return;
-        }
-        const pc = pcRef.current;
-        if (row.answer && pc && !pc.currentRemoteDescription && row.caller_id === userId) {
-          try {
-            await pc.setRemoteDescription(new RTCSessionDescription(row.answer));
-            await flushCandidates(pc);
-            setConnecting(false);
-          } catch { setCallError('کال کنکشن قائم نہیں ہو سکا۔'); }
-        }
-      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'call_sessions', filter: `id=eq.${call.id}` },
+        (payload) => { void applyCallUpdate(payload.new as CallRow); })
       .subscribe();
+    // A very fast answer can arrive before the realtime subscription is ready.
+    void supabase.from('call_sessions').select('*').eq('id', call.id).maybeSingle()
+      .then(({ data }) => { if (data) void applyCallUpdate(data as CallRow); });
     const iceChannel = supabase.channel(`call-ice-${call.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'call_ice_candidates', filter: `call_id=eq.${call.id}` }, async (payload) => {
         const row = payload.new as { id: number; sender_id: string; candidate: RTCIceCandidateInit };
@@ -197,7 +253,7 @@ export const CallControls: React.FC<{
         throw new Error('اس براؤزر میں کالنگ سپورٹ دستیاب نہیں۔ Chrome یا Safari کا تازہ ورژن استعمال کریں۔');
       }
       const id = crypto.randomUUID();
-      const pc = await preparePeer(id, type);
+      const pc = await preparePeer(id, type, false);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       const { data, error } = await supabase.from('call_sessions').insert({
@@ -205,6 +261,8 @@ export const CallControls: React.FC<{
         status: 'ringing', offer: pc.localDescription?.toJSON() ?? offer,
       }).select('*').single();
       if (error) throw error;
+      callSessionReadyRef.current = true;
+      await flushLocalCandidates();
       setCall(data as CallRow);
     } catch (error) {
       closeMedia();
@@ -224,7 +282,7 @@ export const CallControls: React.FC<{
       if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === 'undefined') {
         throw new Error('اس براؤزر میں کالنگ سپورٹ دستیاب نہیں۔');
       }
-      const pc = await preparePeer(current.id, current.call_type);
+      const pc = await preparePeer(current.id, current.call_type, true);
       await pc.setRemoteDescription(new RTCSessionDescription(current.offer));
       await flushCandidates(pc);
       const answer = await pc.createAnswer();
